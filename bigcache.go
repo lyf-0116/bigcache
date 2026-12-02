@@ -258,7 +258,7 @@ func (c *BigCache) onEvict(oldestEntry []byte, currentTimestamp uint64, evict fu
 	if currentTimestamp < oldestTimestamp {
 		return false
 	}
-	if currentTimestamp-oldestTimestamp > c.lifeWindow {
+	if currentTimestamp-oldestTimestamp >= c.lifeWindow {
 		evict(Expired)
 		return true
 	}

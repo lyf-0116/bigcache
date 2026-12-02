@@ -44,6 +44,29 @@ func TestEntriesIterator(t *testing.T) {
 	assertEqual(t, keysCount, len(keys))
 }
 
+func TestEntriesIteratorSkipsExpiredEntries(t *testing.T) {
+	t.Parallel()
+
+	// given
+	clock := mockedClock{value: 0}
+	cache, _ := newBigCache(context.Background(), Config{
+		Shards:             1,
+		LifeWindow:         5 * time.Second,
+		MaxEntriesInWindow: 2,
+		MaxEntrySize:       256,
+	}, &clock)
+
+	cache.Set("key1", []byte("value1"))
+	cache.Set("key2", []byte("value2"))
+
+	// when: entries expire without any write triggering eviction
+	clock.set(6)
+	iterator := cache.Iterator()
+
+	// then
+	assertEqual(t, false, iterator.SetNext())
+}
+
 func TestEntriesIteratorWithMostShardsEmpty(t *testing.T) {
 	t.Parallel()
 

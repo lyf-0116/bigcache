@@ -291,8 +291,11 @@ func TestTimingEvictionShouldEvictOnlyFromUpdatedShard(t *testing.T) {
 	value, err := cache.Get("key")
 
 	// then
-	noError(t, err)
-	assertEqual(t, []byte("value"), value)
+	assertEqual(t, ErrEntryNotFound, err)
+	assertEqual(t, []byte(nil), value)
+	// the expired entry is refused on read, but the write to key2's shard
+	// must not evict entries from key's shard
+	assertEqual(t, 2, cache.Len())
 }
 
 func TestCleanShouldEvictAll(t *testing.T) {
@@ -1229,42 +1232,76 @@ func TestBigCache_GetWithInfo(t *testing.T) {
 		name     string
 		clock    int64
 		wantData string
-		wantResp Response
+		wantErr  error
 	}{
 		{
 			name:     "zero",
 			clock:    0,
 			wantData: value,
-			wantResp: Response{},
 		},
 		{
 			name:     "Before Expired",
 			clock:    4,
 			wantData: value,
-			wantResp: Response{},
 		},
 		{
-			name:     "Expired",
-			clock:    5,
-			wantData: value,
-			wantResp: Response{EntryStatus: Expired},
+			name:    "Expired",
+			clock:   5,
+			wantErr: ErrEntryNotFound,
 		},
 		{
-			name:     "After Expired",
-			clock:    6,
-			wantData: value,
-			wantResp: Response{EntryStatus: Expired},
+			name:    "After Expired",
+			clock:   6,
+			wantErr: ErrEntryNotFound,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock.set(tc.clock)
 			data, resp, err := cache.GetWithInfo(key)
 
-			assertEqual(t, []byte(tc.wantData), data)
-			noError(t, err)
-			assertEqual(t, tc.wantResp, resp)
+			assertEqual(t, tc.wantErr, err)
+			assertEqual(t, Response{}, resp)
+			if tc.wantErr == nil {
+				assertEqual(t, []byte(tc.wantData), data)
+			} else {
+				assertEqual(t, []byte(nil), data)
+			}
 		})
 	}
+}
+
+func TestExpiredEntryGetCountsAsMiss(t *testing.T) {
+	t.Parallel()
+
+	// given
+	clock := mockedClock{value: 0}
+	cache, _ := newBigCache(context.Background(), Config{
+		Shards:             1,
+		LifeWindow:         5 * time.Second,
+		MaxEntriesInWindow: 1,
+		MaxEntrySize:       256,
+	}, &clock)
+	cache.Set("key", []byte("value"))
+
+	// when
+	clock.set(4)
+	value, err := cache.Get("key")
+
+	// then
+	noError(t, err)
+	assertEqual(t, []byte("value"), value)
+
+	// when: exactly at the end of the life window the entry is expired
+	clock.set(5)
+	value, err = cache.Get("key")
+
+	// then
+	assertEqual(t, ErrEntryNotFound, err)
+	assertEqual(t, []byte(nil), value)
+
+	stats := cache.Stats()
+	assertEqual(t, int64(1), stats.Hits)
+	assertEqual(t, int64(1), stats.Misses)
 }
 
 func TestBigCache_GetWithInfoCollision(t *testing.T) {

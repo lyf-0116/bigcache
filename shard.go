@@ -36,8 +36,8 @@ func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, re
 	if len(key) > maxKeyLength {
 		return nil, resp, ErrEntryNotFound
 	}
-	currentTime := uint64(s.clock.Epoch())
 	s.lock.RLock()
+	currentTime := uint64(s.clock.Epoch())
 	wrappedEntry, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
@@ -52,10 +52,12 @@ func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, re
 		return nil, resp, ErrEntryNotFound
 	}
 
-	entry = readEntry(wrappedEntry)
 	if s.isExpired(wrappedEntry, currentTime) {
-		resp.EntryStatus = Expired
+		s.miss()
+		s.lock.RUnlock()
+		return nil, resp, ErrEntryNotFound
 	}
+	entry = readEntry(wrappedEntry)
 	s.lock.RUnlock()
 	s.hit(hashedKey)
 	return entry, resp, nil
@@ -66,6 +68,7 @@ func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
 		return nil, ErrEntryNotFound
 	}
 	s.lock.RLock()
+	currentTime := uint64(s.clock.Epoch())
 	wrappedEntry, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
@@ -77,6 +80,11 @@ func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
 		if s.isVerbose {
 			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, entryKey, hashedKey)
 		}
+		return nil, ErrEntryNotFound
+	}
+	if s.isExpired(wrappedEntry, currentTime) {
+		s.miss()
+		s.lock.RUnlock()
 		return nil, ErrEntryNotFound
 	}
 	entry := readEntry(wrappedEntry)
@@ -139,9 +147,7 @@ func (s *cacheShard) set(key string, hashedKey uint64, entry []byte) error {
 	}
 
 	if !s.cleanEnabled {
-		if oldestEntry, err := s.entries.Peek(); err == nil {
-			s.onEvict(oldestEntry, currentTimestamp, s.removeOldestEntry)
-		}
+		s.evictExpired(currentTimestamp)
 	}
 
 	w := wrapEntry(currentTimestamp, hashedKey, key, entry, &s.entryBuffer)
@@ -163,9 +169,7 @@ func (s *cacheShard) addNewWithoutLock(key string, hashedKey uint64, entry []byt
 	currentTimestamp := uint64(s.clock.Epoch())
 
 	if !s.cleanEnabled {
-		if oldestEntry, err := s.entries.Peek(); err == nil {
-			s.onEvict(oldestEntry, currentTimestamp, s.removeOldestEntry)
-		}
+		s.evictExpired(currentTimestamp)
 	}
 
 	w := wrapEntry(currentTimestamp, hashedKey, key, entry, &s.entryBuffer)
@@ -189,9 +193,7 @@ func (s *cacheShard) setWrappedEntryWithoutLock(currentTimestamp uint64, w []byt
 	}
 
 	if !s.cleanEnabled {
-		if oldestEntry, err := s.entries.Peek(); err == nil {
-			s.onEvict(oldestEntry, currentTimestamp, s.removeOldestEntry)
-		}
+		s.evictExpired(currentTimestamp)
 	}
 
 	for {
@@ -302,20 +304,31 @@ func (s *cacheShard) isExpired(oldestEntry []byte, currentTimestamp uint64) bool
 
 func (s *cacheShard) cleanUp(currentTimestamp uint64) {
 	s.lock.Lock()
+	s.evictExpired(currentTimestamp)
+	s.lock.Unlock()
+}
+
+func (s *cacheShard) evictExpired(currentTimestamp uint64) {
 	for {
-		if oldestEntry, err := s.entries.Peek(); err != nil {
-			break
-		} else if evicted := s.onEvict(oldestEntry, currentTimestamp, s.removeOldestEntry); !evicted {
-			break
+		oldestEntry, err := s.entries.Peek()
+		if err != nil {
+			return
+		}
+		if evicted := s.onEvict(oldestEntry, currentTimestamp, s.removeOldestEntry); !evicted {
+			return
 		}
 	}
-	s.lock.Unlock()
 }
 
 func (s *cacheShard) getEntry(hashedKey uint64) ([]byte, error) {
 	s.lock.RLock()
 
 	entry, err := s.getWrappedEntry(hashedKey)
+	if err == nil && s.isExpired(entry, uint64(s.clock.Epoch())) {
+		s.miss()
+		s.lock.RUnlock()
+		return nil, ErrEntryNotFound
+	}
 	// copy entry
 	newEntry := make([]byte, len(entry))
 	copy(newEntry, entry)
